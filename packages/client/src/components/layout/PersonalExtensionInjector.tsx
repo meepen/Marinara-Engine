@@ -1,5 +1,13 @@
+import * as React from "react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import { AppBanner } from "../ui/AppBanner";
+import { Button, IconButton } from "../ui/Button";
+import { FieldGroup } from "../ui/FieldGroup";
+import { Input, Textarea } from "../ui/Input";
+import { Slider } from "../ui/Slider";
+import { Spinner } from "../ui/Spinner";
+import { Switch } from "../ui/Switch";
 import {
   CSRF_HEADER,
   CSRF_HEADER_VALUE,
@@ -21,6 +29,11 @@ import {
   removePersonalExtensionContributions,
   setPersonalExtensionContributionDispatcher,
 } from "../../lib/personal-extension-contributions";
+import {
+  registerCharacterEditorExtensionTab,
+  removeCharacterEditorExtensionTabs,
+  type CharacterEditorExtensionTabDescriptor,
+} from "../../lib/personal-extension-editor-tabs";
 import {
   registerPersonalExtensionDiceFormat,
   removePersonalExtensionDiceFormat,
@@ -44,6 +57,30 @@ type FullPageExtensionIdentity = {
   contentHash: string;
 };
 
+type ExtensionBannerProps = {
+  tone?: "info" | "warning" | "danger";
+  title: React.ReactNode;
+  body?: React.ReactNode;
+  actions?: React.ReactNode;
+  onDismiss?: () => void;
+};
+
+function ExtensionBanner({ tone = "warning", title, body, actions, onDismiss }: ExtensionBannerProps) {
+  return (
+    <AppBanner
+      id="extension-banner"
+      embedded
+      severity={tone === "danger" ? "critical" : "warning"}
+      tone={tone === "info" ? "accent" : undefined}
+      dismissible={typeof onDismiss === "function"}
+      title={title}
+      body={body ?? null}
+      actions={actions}
+      onDismiss={onDismiss}
+    />
+  );
+}
+
 type FullPageExtensionApi = PersonalExtensionTokenApi & {
   version: 1;
   extension: Readonly<FullPageExtensionIdentity>;
@@ -52,6 +89,21 @@ type FullPageExtensionApi = PersonalExtensionTokenApi & {
     get: () => Promise<Record<string, unknown>>;
     patch: (value: Record<string, unknown>) => Promise<Record<string, unknown>>;
     clear: () => Promise<void>;
+  }>;
+  ui: Readonly<{
+    React: typeof React;
+    components: Readonly<{
+      Button: typeof Button;
+      IconButton: typeof IconButton;
+      Input: typeof Input;
+      Textarea: typeof Textarea;
+      FieldGroup: typeof FieldGroup;
+      Switch: typeof Switch;
+      Slider: typeof Slider;
+      Spinner: typeof Spinner;
+      Banner: typeof ExtensionBanner;
+    }>;
+    registerCharacterEditorTab: (descriptor: CharacterEditorExtensionTabDescriptor) => { remove: () => void };
   }>;
   fetch: typeof window.fetch;
   setTimeout: (callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => number;
@@ -270,6 +322,7 @@ async function cleanupExtension(id: string) {
 
   const fullPage = activeFullPageExtensions.get(id);
   activeFullPageExtensions.delete(id);
+  removeCharacterEditorExtensionTabs(id);
   if (!fullPage) return;
   fullPage.script.remove();
   fullPage.style?.remove();
@@ -317,6 +370,25 @@ function createFullPageExtensionApi(active: ActiveFullPageExtension): FullPageEx
       if (!response.ok) throw new Error(`Storage clear failed (${response.status})`);
     },
   });
+  const ui = Object.freeze({
+    React,
+    components: Object.freeze({
+      Button,
+      IconButton,
+      Input,
+      Textarea,
+      FieldGroup,
+      Switch,
+      Slider,
+      Spinner,
+      Banner: ExtensionBanner,
+    }),
+    registerCharacterEditorTab(descriptor: CharacterEditorExtensionTabDescriptor) {
+      const remove = registerCharacterEditorExtensionTab(active.extension.id, descriptor);
+      active.cleanupFns.push(remove);
+      return Object.freeze({ remove });
+    },
+  });
   const api: FullPageExtensionApi = {
     version: 1,
     estimateTextTokens,
@@ -328,6 +400,7 @@ function createFullPageExtensionApi(active: ActiveFullPageExtension): FullPageEx
       error: console.error.bind(console, `[Personal Extension ${active.extension.name}]`),
     }),
     storage,
+    ui,
     fetch: (input, init) => fetchForPersonalExtension(active.extension.id, input, init),
     setTimeout(callback, delay, ...args) {
       const timerId = window.setTimeout(() => {

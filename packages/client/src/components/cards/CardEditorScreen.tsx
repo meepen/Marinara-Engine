@@ -3,7 +3,17 @@
 // card read, the draft session, the write lock, dirty state, the leave save, the save state and Prof. Mari's review.
 // What a library does (save rules, avatar, delete, menu, sections) lives in useCharacterCardActions and
 // usePersonaCardActions (#10015 D4d-2b).
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Component,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 import { useTranslation as useUiTranslation } from "react-i18next";
 import type { CardLibrary } from "@marinara-engine/shared";
@@ -24,6 +34,73 @@ import { cn } from "../../lib/utils";
 import { MariFieldReviewProvider, useMariFieldReview } from "../characters/MariFieldReview";
 import { CHARACTER_TABS, useCharacterCardActions } from "../characters/use-character-card-actions";
 import { PERSONA_TABS, usePersonaCardActions } from "../personas/use-persona-card-actions";
+import {
+  useCharacterEditorExtensionTabs,
+  type RegisteredCharacterEditorTab,
+} from "../../lib/personal-extension-editor-tabs";
+
+class ExtensionTabErrorBoundary extends Component<{ label: string; children: ReactNode }, { hasError: boolean }> {
+  state = { hasError: false };
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  componentDidCatch(error: unknown) {
+    console.warn(`[Personal Extension] Character editor tab "${this.props.label}" render failed`, error);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="mari-editor-panel p-3 text-xs text-[var(--muted-foreground)]">
+          Extension tab "{this.props.label}" failed to render. Check console for details.
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function CharacterEditorExtensionMount({
+  tab,
+  characterId,
+}: {
+  tab: RegisteredCharacterEditorTab;
+  characterId: string;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const TabComponent = tab.component;
+  useEffect(() => {
+    if (TabComponent || !tab.mount) return;
+    const el = ref.current;
+    if (!el) return;
+    let cleanup: void | (() => void);
+    try {
+      cleanup = tab.mount(el, { characterId });
+    } catch (error) {
+      console.warn(`[Personal Extension] Character editor tab "${tab.label}" mount failed`, error);
+    }
+    return () => {
+      if (typeof cleanup === "function") {
+        try {
+          cleanup();
+        } catch (error) {
+          console.warn(`[Personal Extension] Character editor tab "${tab.label}" cleanup failed`, error);
+        }
+      }
+      el.replaceChildren();
+    };
+  }, [tab, TabComponent, characterId]);
+
+  if (TabComponent) {
+    return (
+      <div className="w-full">
+        <ExtensionTabErrorBoundary key={`${tab.key}:${characterId}`} label={tab.label}>
+          <TabComponent characterId={characterId} />
+        </ExtensionTabErrorBoundary>
+      </div>
+    );
+  }
+  return <div ref={ref} className="w-full" />;
+}
 
 /** What differs per library at the spine: its tabs, its store keys and its conflict copy. */
 const LIBRARIES = {
@@ -69,10 +146,20 @@ export function CardEditorScreen({ library, id }: { library: CardLibrary; id: st
   // An old tab id (`sprites`) or an unknown one is not a section: start on the first, and let the section hook open
   // the subsection the id names. Opening the same card again on another section moves there.
   const tabs: readonly { id: string }[] = config.tabs;
-  const [activeTab, setActiveTab] = useState<string>(() => tabs.find((tab) => tab.id === initialTab)?.id ?? "metadata");
+  const extensionTabs = useCharacterEditorExtensionTabs();
+  const resolveInitialTab = useCallback(
+    (target: string | null | undefined) => {
+      if (!target) return "metadata";
+      if (tabs.some((tab) => tab.id === target)) return target;
+      if (library === "character" && extensionTabs.some((tab) => tab.tabId === target)) return target;
+      return "metadata";
+    },
+    [tabs, library, extensionTabs],
+  );
+  const [activeTab, setActiveTab] = useState<string>(() => resolveInitialTab(initialTab));
   useEffect(() => {
-    setActiveTab(tabs.find((tab) => tab.id === initialTab)?.id ?? "metadata");
-  }, [id, initialTab, tabs]);
+    setActiveTab(resolveInitialTab(initialTab));
+  }, [id, initialTab, resolveInitialTab]);
 
   // One draft against the loaded card: dirty by value, refetches merged field by field, a save sends only the changed
   // fields. A refetch that changed a field the user also changed keeps the user's text, and says so.
@@ -288,6 +375,19 @@ export function CardEditorScreen({ library, id }: { library: CardLibrary; id: st
     if (review.fields.some((field) => field.entityId === id)) void restoreTakenOver();
   }, [mariReview.review, id]);
 
+  const combinedTabs = useMemo(() => {
+    if (library !== "character" || !extensionTabs.length) return actions.tabs;
+    return [
+      ...actions.tabs,
+      ...extensionTabs.map((t) => ({
+        id: t.tabId,
+        label: t.label,
+        icon: t.icon,
+        group: t.group ?? "Extensions",
+      })),
+    ];
+  }, [library, actions.tabs, extensionTabs]);
+
   const view = actions.view;
   if (isLoading || !view) {
     return (
@@ -308,7 +408,7 @@ export function CardEditorScreen({ library, id }: { library: CardLibrary; id: st
         <CardEditor
           {...view.editor}
           busy={writeLock.busy}
-          tabs={actions.tabs}
+          tabs={combinedTabs}
           activeTab={activeTab}
           onTabChange={scrollToSection}
           saveLabel={actions.saveLabel ?? localizeUi(saving ? "editor.save.saving" : "editor.save.action")}
@@ -325,6 +425,12 @@ export function CardEditorScreen({ library, id }: { library: CardLibrary; id: st
           onRevealWorkingField={revealWorkingField}
         >
           {view.sections}
+          {library === "character" &&
+            extensionTabs.map((extTab) => (
+              <section key={extTab.key} data-editor-section={extTab.tabId} className="mari-editor-section space-y-4">
+                <CharacterEditorExtensionMount tab={extTab} characterId={id} />
+              </section>
+            ))}
         </CardEditor>
       </div>
     </MariFieldReviewProvider>
