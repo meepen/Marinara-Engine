@@ -31,6 +31,7 @@ import {
 import { fetchForPersonalExtension } from "../../lib/personal-extension-traffic";
 import { translate } from "../../localization/i18n";
 import { useChatStore } from "../../stores/chat.store";
+import { useUIStore } from "../../stores/ui.store";
 
 type ActiveClientExtension = {
   contentHash: string;
@@ -44,6 +45,65 @@ type FullPageExtensionIdentity = {
   contentHash: string;
 };
 
+type ExtensionToastAction = {
+  label: string;
+  primary?: boolean;
+  onClick?: () => unknown;
+};
+
+type ExtensionToastOptions = {
+  id?: string;
+  type?: "info" | "success" | "warning" | "error";
+  description?: string;
+  duration?: number;
+  actions?: readonly ExtensionToastAction[];
+  onDismiss?: () => void;
+};
+
+function ExtensionToastActionButton({ action }: { action: ExtensionToastAction }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={async () => {
+        setBusy(true);
+        try {
+          await action.onClick?.();
+        } finally {
+          setBusy(false);
+        }
+      }}
+      className={
+        action.primary
+          ? "inline-flex items-center rounded-md bg-[var(--primary)] px-2.5 py-1 text-xs font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
+          : "inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--secondary)] px-2.5 py-1 text-xs font-medium text-[var(--foreground)] transition-opacity hover:opacity-90 disabled:opacity-50"
+      }
+    >
+      {action.label}
+    </button>
+  );
+}
+
+function ExtensionToastBody({
+  description,
+  actions,
+}: {
+  description?: string;
+  actions: readonly ExtensionToastAction[];
+}) {
+  return (
+    <div className="mt-1 flex flex-col gap-2">
+      {description && <div className="text-xs leading-snug text-[var(--muted-foreground)]">{description}</div>}
+      <div className="flex flex-wrap gap-1.5">
+        {actions.map((action, idx) => (
+          <ExtensionToastActionButton key={`${idx}:${action.label}`} action={action} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 type FullPageExtensionApi = PersonalExtensionTokenApi & {
   version: 1;
   extension: Readonly<FullPageExtensionIdentity>;
@@ -52,6 +112,15 @@ type FullPageExtensionApi = PersonalExtensionTokenApi & {
     get: () => Promise<Record<string, unknown>>;
     patch: (value: Record<string, unknown>) => Promise<Record<string, unknown>>;
     clear: () => Promise<void>;
+  }>;
+  context: Readonly<{
+    get: () => PersonalExtensionContextSnapshot;
+    subscribe: (listener: (snapshot: PersonalExtensionContextSnapshot) => void) => () => void;
+  }>;
+  ui: Readonly<{
+    openCharacterEditor: (characterId: string, options?: { tabId?: string }) => void;
+    toast: (message: string, options?: ExtensionToastOptions) => string | number;
+    dismissToast: (id?: string | number) => void;
   }>;
   fetch: typeof window.fetch;
   setTimeout: (callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => number;
@@ -317,6 +386,87 @@ function createFullPageExtensionApi(active: ActiveFullPageExtension): FullPageEx
       if (!response.ok) throw new Error(`Storage clear failed (${response.status})`);
     },
   });
+  const context = Object.freeze({
+    get: () => readPersonalExtensionContext(),
+    subscribe(listener: (snapshot: PersonalExtensionContextSnapshot) => void) {
+      if (typeof listener !== "function") throw new TypeError("context.subscribe requires a function");
+      let lastKey = personalExtensionContextKey(readPersonalExtensionContext());
+      const unsub = useChatStore.subscribe(() => {
+        const next = readPersonalExtensionContext();
+        const nextKey = personalExtensionContextKey(next);
+        if (nextKey === lastKey) return;
+        lastKey = nextKey;
+        try {
+          listener(next);
+        } catch (error) {
+          console.warn(`[Personal Extension ${active.extension.name}] context listener failed`, error);
+        }
+      });
+      active.cleanupFns.push(unsub);
+      return unsub;
+    },
+  });
+  const ownedToastIds = new Set<string | number>();
+  const scopedToastId = (rawId: string | number) =>
+    typeof rawId === "string" ? `ext:${active.extension.id}:${rawId}` : rawId;
+  active.cleanupFns.push(() => {
+    for (const id of ownedToastIds) toast.dismiss(id);
+    ownedToastIds.clear();
+  });
+
+  const ui = Object.freeze({
+    openCharacterEditor(characterId: string, options?: { tabId?: string }) {
+      const id = String(characterId || "").trim();
+      if (!id) throw new TypeError("openCharacterEditor requires a characterId");
+      const initialTab = options?.tabId ? String(options.tabId).trim() : undefined;
+      useUIStore.getState().openCharacterDetail(id, initialTab ? { initialTab } : undefined);
+    },
+    toast(message: string, options?: ExtensionToastOptions) {
+      const text = String(message ?? "");
+      const id = options?.id !== undefined ? scopedToastId(options.id) : undefined;
+      const hasActions = Boolean(options?.actions?.length);
+      const opts = {
+        ...(id !== undefined ? { id } : {}),
+        ...(hasActions
+          ? {
+              description: <ExtensionToastBody description={options?.description} actions={options?.actions ?? []} />,
+              duration: options?.duration ?? Infinity,
+            }
+          : {
+              ...(options?.description ? { description: options.description } : {}),
+              ...(options?.duration !== undefined ? { duration: options.duration } : {}),
+            }),
+        ...(options?.onDismiss
+          ? {
+              onDismiss: () => {
+                if (id !== undefined) ownedToastIds.delete(id);
+                options.onDismiss?.();
+              },
+            }
+          : {}),
+      };
+      const toastId =
+        options?.type === "success"
+          ? toast.success(text, opts)
+          : options?.type === "warning"
+            ? toast.warning(text, opts)
+            : options?.type === "error"
+              ? toast.error(text, opts)
+              : toast(text, opts);
+      ownedToastIds.add(toastId);
+      return toastId;
+    },
+    dismissToast(id?: string | number) {
+      if (id === undefined) {
+        for (const tid of ownedToastIds) toast.dismiss(tid);
+        ownedToastIds.clear();
+        return;
+      }
+      const target = scopedToastId(id);
+      ownedToastIds.delete(target);
+      toast.dismiss(target);
+    },
+  });
   const api: FullPageExtensionApi = {
     version: 1,
     estimateTextTokens,
@@ -328,6 +478,8 @@ function createFullPageExtensionApi(active: ActiveFullPageExtension): FullPageEx
       error: console.error.bind(console, `[Personal Extension ${active.extension.name}]`),
     }),
     storage,
+    context,
+    ui,
     fetch: (input, init) => fetchForPersonalExtension(active.extension.id, input, init),
     setTimeout(callback, delay, ...args) {
       const timerId = window.setTimeout(() => {
