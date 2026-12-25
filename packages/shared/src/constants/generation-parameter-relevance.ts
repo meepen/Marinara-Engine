@@ -83,6 +83,8 @@ export interface ModelParameterCapabilities {
   supportedParameters?: GenerationParameterKey[];
   /** Settings this service refused for this model, which the Engine now leaves out (parameter-refusals.ts). */
   refusedParameters?: GenerationParameterKey[];
+  /** Extra non-standard request parameters advertised by the model (e.g. steering). */
+  customParameters?: string[];
 }
 
 export interface GenerationParameterContext {

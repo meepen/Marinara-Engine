@@ -5,6 +5,7 @@
 // and `MODEL_CATALOG_REFRESH=false` switches it off.
 import {
   isLocalAuthProvider,
+  isReservedManagedGenerationParameterKey,
   type GenerationParameterKey,
   type ModelCatalogPricing,
   type ModelParameterCapabilities,
@@ -147,6 +148,20 @@ const OPENROUTER_PARAMETER_FIELDS: Record<string, GenerationParameterKey> = {
   reasoning_effort: "reasoningEffort",
   verbosity: "verbosity",
 };
+
+/** Extra non-standard request parameters advertised by a custom endpoint via `supported_parameters`. */
+export function readModelCustomParameters(model: Record<string, unknown>): string[] | undefined {
+  if (!Array.isArray(model.supported_parameters)) return undefined;
+  const params = new Set<string>();
+  for (const field of model.supported_parameters) {
+    if (typeof field !== "string") continue;
+    const trimmed = field.trim().toLowerCase();
+    if (trimmed && !isReservedManagedGenerationParameterKey(trimmed) && !(trimmed in OPENROUTER_PARAMETER_FIELDS)) {
+      params.add(trimmed);
+    }
+  }
+  return params.size > 0 ? [...params].sort() : undefined;
+}
 
 export function readOpenRouterModelCapabilities(
   model: Record<string, unknown>,
@@ -321,7 +336,12 @@ export function normalizeModelsResponse(provider: string, json: Record<string, u
       const data = (json.data ?? []) as Array<Record<string, unknown> & { id?: string; name?: string }>;
       return data
         .map((m) => {
-          const capabilities = provider === "openrouter" ? readOpenRouterModelCapabilities(m) : undefined;
+          const openRouterCaps = provider === "openrouter" ? readOpenRouterModelCapabilities(m) : undefined;
+          const customParameters = provider === "custom" ? readModelCustomParameters(m) : undefined;
+          const capabilities: ModelParameterCapabilities | undefined =
+            openRouterCaps || customParameters
+              ? { ...openRouterCaps, ...(customParameters ? { customParameters } : {}) }
+              : undefined;
           return {
             id: m.id ?? "",
             name: m.name ?? m.id ?? "",

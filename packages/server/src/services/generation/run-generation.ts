@@ -28,9 +28,13 @@ import {
   AUDIO_MIME_MAP,
   getRoleplaySoundSource,
   resolvePersonaStatsFieldSettings,
+  extractCharacterLlmRequestParameterRules,
+  resolveLlmRequestParameterRules,
+  recordOrNull,
   utf8ByteLength,
   bytesToBase64,
 } from "@marinara-engine/shared";
+import { discoverConnectionModels } from "../connections/model-discovery.js";
 import { GAME_STARTING_GEAR_TAKEN_KEY, readGameStartingGearTaken } from "../game/game-starting-gear.service.js";
 import {
   currentRoomGeneration,
@@ -10506,6 +10510,37 @@ export function createGenerationRunner(
             });
           };
 
+          let effectiveCustomParameters = customParameters;
+          if (targetCharId) {
+            const targetCharRecord = await chars.getById(targetCharId);
+            const paramRules = extractCharacterLlmRequestParameterRules(targetCharRecord?.data);
+            if (paramRules.some((r) => r.enabled !== false) && conn.id !== LOCAL_SIDECAR_CONNECTION_ID) {
+              const dbConn = await connections.getWithKey(conn.id);
+              const catalog = dbConn ? await connections.readCatalog(dbConn) : null;
+              let catalogModels = catalog?.models;
+              if (!catalogModels && dbConn) {
+                const discovered = await discoverConnectionModels(dbConn);
+                if (!("failure" in discovered)) catalogModels = discovered.models;
+              }
+              const matchedModel = catalogModels?.find((m) => m.id === conn.model);
+              const matchedCaps = recordOrNull(matchedModel?.capabilities);
+              const capabilities = Array.isArray(matchedCaps?.customParameters)
+                ? matchedCaps.customParameters.filter((p): p is string => typeof p === "string")
+                : [];
+              const ruleParams = resolveLlmRequestParameterRules(paramRules, {
+                chatMode,
+                provider: conn.provider,
+                capabilities,
+              });
+              const additiveRuleParams = Object.fromEntries(
+                Object.entries(ruleParams).filter(([key]) => !Object.hasOwn(customParameters, key)),
+              );
+              if (Object.keys(additiveRuleParams).length > 0) {
+                effectiveCustomParameters = mergeCustomParameters(customParameters, additiveRuleParams);
+              }
+            }
+          }
+
           const textChatOptions: ChatOptions = {
             // The provider fits the formatted prompt again (Single user message adds role labels): it must not cut the
             // newest turn either.
@@ -10532,7 +10567,7 @@ export function createGenerationRunner(
             excludePastReasoning,
             verbosity: verbosity ?? undefined,
             serviceTier,
-            customParameters,
+            customParameters: effectiveCustomParameters,
             enabledParameters,
             suppressModelParameters,
             openrouterProvider: conn.openrouterProvider ?? undefined,
@@ -10611,7 +10646,7 @@ export function createGenerationRunner(
                     excludePastReasoning,
                     verbosity: verbosity ?? undefined,
                     serviceTier,
-                    customParameters,
+                    customParameters: effectiveCustomParameters,
                     enabledParameters,
                     suppressModelParameters,
                     onThinking,

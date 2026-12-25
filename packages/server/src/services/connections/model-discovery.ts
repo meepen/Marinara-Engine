@@ -12,6 +12,8 @@ import {
   XAI_SPEECH_MODELS,
   ZAI_IMAGE_MODELS,
   isNanoGptBaseUrl,
+  isReservedManagedGenerationParameterKey,
+  recordOrNull,
   speaksOpenAIChat,
 } from "@marinara-engine/shared";
 import { isProviderLocalUrlsEnabled } from "../../config/runtime-config.js";
@@ -36,7 +38,7 @@ import { fetchGrokCliModels } from "../llm/providers/grok-subscription.provider.
 import { fetchAtlasCloudModels } from "../media/atlas-cloud.js";
 import type { createConnectionsStorage } from "../storage/connections.storage.js";
 import { fetchNanoGptVideoModels } from "../video/video-generation.js";
-import { normalizeModelsResponse } from "./model-catalog.js";
+import { normalizeModelsResponse, readModelCustomParameters } from "./model-catalog.js";
 import {
   DEFAULT_ATLAS_CLOUD_VIDEO_BASE_URL,
   DEFAULT_NANOGPT_VIDEO_BASE_URL,
@@ -172,6 +174,72 @@ function knownNovelAiImageModels() {
 async function nanoGptSpeechCatalog(baseUrl: string, apiKey: string) {
   const speech = await fetchNanoGptSpeechModels(baseUrl, apiKey);
   return speech.map(({ id, name }) => ({ id, name, outputModalities: ["audio"] }));
+}
+
+function gatewayModelInfoUrl(modelsUrl: string): string | null {
+  try {
+    const url = new URL(modelsUrl);
+    if (!/\/models$/i.test(url.pathname)) return null;
+    url.pathname = url.pathname.replace(/\/models$/i, "/model/info");
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** Merge per-model custom pass-through parameters advertised by multi-model gateways (e.g. LiteLLM `/model/info`). */
+async function mergeGatewayModelInfoCapabilities(
+  models: ReturnType<typeof normalizeModelsResponse>,
+  modelsUrl: string,
+  headers: Record<string, string>,
+): Promise<void> {
+  const infoUrl = gatewayModelInfoUrl(modelsUrl);
+  if (!infoUrl) return;
+  try {
+    const res = await safeFetch(infoUrl, {
+      headers: requestHeadersWithDefaultUserAgent(headers),
+      policy: {
+        allowLocal: isProviderLocalUrlsEnabled(),
+        allowLoopback: true,
+        allowMdns: true,
+        allowedProtocols: ["https:", "http:"],
+        flagName: "PROVIDER_LOCAL_URLS_ENABLED",
+      },
+      maxResponseBytes: 5 * 1024 * 1024,
+      decodeCompressedResponse: true,
+    });
+    if (!res.ok) return;
+    const json = recordOrNull(await res.json().catch(() => null));
+    const entries = Array.isArray(json?.data) ? json.data : [];
+    const byModel = new Map<string, Set<string>>();
+    for (const entry of entries) {
+      const rec = recordOrNull(entry);
+      const name = typeof rec?.model_name === "string" ? rec.model_name.trim() : "";
+      if (!name) continue;
+      const params = byModel.get(name) ?? new Set<string>();
+      byModel.set(name, params);
+      const litellmParams = recordOrNull(rec?.litellm_params);
+      if (Array.isArray(litellmParams?.allowed_openai_params)) {
+        for (const p of litellmParams.allowed_openai_params) {
+          const key = typeof p === "string" ? p.trim().toLowerCase() : "";
+          if (key && !isReservedManagedGenerationParameterKey(key)) params.add(key);
+        }
+      }
+      const modelInfo = recordOrNull(rec?.model_info);
+      if (modelInfo) {
+        for (const p of readModelCustomParameters(modelInfo) ?? []) params.add(p);
+      }
+    }
+    for (const model of models) {
+      const extra = byModel.get(model.id);
+      if (!extra?.size) continue;
+      const merged = new Set([...(model.capabilities?.customParameters ?? []), ...extra]);
+      model.capabilities = { ...model.capabilities, customParameters: [...merged].sort() };
+    }
+  } catch (err) {
+    // Optional endpoint; only present on LiteLLM and compatible gateways.
+    logger.debug(err, "Gateway /model/info capability probe skipped");
+  }
 }
 
 /**
@@ -712,6 +780,9 @@ export async function discoverConnectionModels(
     }
 
     const models = normalizeModelsResponse(conn.provider, json);
+    if (conn.provider === "custom" && models.length > 0) {
+      await mergeGatewayModelInfoCapabilities(models, modelsUrl, headers);
+    }
     // NanoGPT lists its speech models apart, so Voice found none in the account's list (#11356).
     if (conn.provider === "nanogpt" && isNanoGptBaseUrl(baseUrl)) {
       try {
